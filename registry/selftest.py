@@ -37,11 +37,18 @@ def main():
 
     os.environ["REGISTRY_OWNER_TOKEN"] = "owner-secret-token"
     os.environ["REGISTRY_MEMBER_TOKEN"] = "member-secret-token"
+    os.environ["REGISTRY_REALM_TOKENS"] = json.dumps({
+        "realm-test-1": "svc-token-realm1",
+        "realm-other-2": "svc-token-realm2",
+    })
+    os.environ["REGISTRY_DEFAULT_REALM_ID"] = "realm-test-1"
     try:
         app = create_app(tmp.name)
     finally:
         del os.environ["REGISTRY_OWNER_TOKEN"]
         del os.environ["REGISTRY_MEMBER_TOKEN"]
+        del os.environ["REGISTRY_REALM_TOKENS"]
+        del os.environ["REGISTRY_DEFAULT_REALM_ID"]
 
     client = TestClient(app, base_url="http://registry.test")
 
@@ -109,11 +116,36 @@ def main():
     r = client.get(f"/api/v1/realms/{realm}/bridges")
     check("directory GET requires member credential", r.status_code == 401)
 
-    # 9. other realm is empty
+    # 9. transitional token cannot read a non-default realm (no leak)
     r = client.get("/api/v1/realms/other-realm/bridges",
                    headers={"Authorization": "Bearer member-secret-token"})
-    check("directory scoped to realm", r.status_code == 200
-          and r.json()["bridges"] == [])
+    check("transitional token pinned to default realm (404, no leak)",
+          r.status_code == 404, r.text)
+
+    # 9b. realm-bound service token reads its own realm
+    r = client.get(f"/api/v1/realms/{realm}/bridges",
+                   headers={"Authorization": "Bearer svc-token-realm1"})
+    check("realm-bound service token reads own realm", r.status_code == 200
+          and len(r.json()["bridges"]) == 1, r.text)
+
+    # 9c. T4: realm A credential querying realm B directory must not leak
+    r = client.get("/api/v1/realms/realm-other-2/bridges",
+                   headers={"Authorization": "Bearer svc-token-realm1"})
+    check("T4 cross-realm directory returns 404", r.status_code == 404, r.text)
+
+    # 9d. directory cache is keyed per realm
+    cache = app.state.directory_cache
+    ok = "realm-test-1" in cache and "realm-other-2" not in cache
+    r = client.get("/api/v1/realms/realm-other-2/bridges",
+                   headers={"Authorization": "Bearer svc-token-realm2"})
+    ok = ok and r.status_code == 200 \
+        and set(cache.keys()) >= {"realm-test-1", "realm-other-2"}
+    check("directory cache keyed per realm", ok, r.text)
+
+    # 9e. bridge cannot re-register into a different realm
+    r = client.post("/api/v1/bridges/register",
+                    json=reg_body(realm_id="realm-other-2"))
+    check("cross-realm re-registration rejected", r.status_code == 403, r.text)
 
     # 10. heartbeat with valid signature keeps online
     ts = int(time.time())
