@@ -1,7 +1,7 @@
 import secrets
 import time
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, constr
 
 import registry.config as cfg
@@ -50,12 +50,39 @@ def create_app(db_path=None):
     db = Database(db_path or cfg.env("REGISTRY_DB_PATH", cfg.DEFAULT_DB_PATH))
     limiter = RateLimiter()
     app.state.db = db
+    app.state.directory_cache = {}
     owner_token = cfg.owner_token()
     member_token = cfg.realm_member_token()
+    service_tokens = cfg.realm_service_tokens()
+    default_realm = cfg.default_realm_id()
+    directory_cache = app.state.directory_cache
 
     def guard(request, scope, limit):
         if not limiter.allow(scope, _client_ip(request), limit):
             raise HTTPException(status_code=429, detail="rate limit exceeded")
+
+    def resolve_service_realm(authorization):
+        """Map a bearer credential to its bound realm, or None.
+
+        Realm-bound service tokens take precedence; the transitional member
+        token is pinned to the configured default realm (ADR-REALM-v1 D3:
+        tokens are audience-scoped and never float across realms).
+        """
+        if not authorization or not authorization.startswith("Bearer "):
+            return None
+        token = authorization[7:]
+        for realm_id, value in service_tokens.items():
+            if secrets.compare_digest(token, value):
+                return realm_id
+        if member_token and secrets.compare_digest(token, member_token):
+            return default_realm
+        return None
+
+    def invalidate_directory_cache(realm_id=None):
+        if realm_id is None:
+            directory_cache.clear()
+        else:
+            directory_cache.pop(realm_id, None)
 
     @app.get("/api/v1/health")
     def health():
@@ -72,7 +99,14 @@ def create_app(db_path=None):
         )
         if not verify_signature(body.public_key, signing, body.signature):
             raise HTTPException(status_code=401, detail="invalid signature")
+        existing = db.get(body.bridge_id)
+        if existing and existing["realm_id"] != body.realm_id:
+            # A bridge is bound to its realm at first registration; moving
+            # realms requires explicit Owner-level re-pairing, not a signed
+            # re-register (ADR-REALM-v1 Realm Fence, bridge_registrations).
+            raise HTTPException(status_code=403, detail="bridge bound to another realm")
         seq = db.register(body.dict())
+        invalidate_directory_cache(body.realm_id)
         return {"ok": True, "registration_seq": seq}
 
     @app.post("/api/v1/bridges/heartbeat")
@@ -88,15 +122,24 @@ def create_app(db_path=None):
             raise HTTPException(status_code=401, detail="invalid signature")
         if not db.heartbeat(body.bridge_id, body.status):
             raise HTTPException(status_code=404, detail="unknown bridge")
+        invalidate_directory_cache(record["realm_id"])
         return {"ok": True}
 
     @app.get("/api/v1/realms/{realm_id}/bridges")
     def realm_bridges(realm_id: str, request: Request,
                       authorization: str = Header(default=None)):
         guard(request, "directory", cfg.RATE_LIMIT_GENERAL)
-        if member_token and not _auth_bearer(authorization, member_token):
-            raise HTTPException(status_code=401, detail="member credential required")
+        token_realm = resolve_service_realm(authorization)
+        if token_realm is None:
+            raise HTTPException(status_code=401, detail="service credential required")
+        if token_realm != realm_id:
+            # T4: cross-realm directory access answers as if the realm does
+            # not exist, so nothing (including its existence) leaks.
+            raise HTTPException(status_code=404, detail="realm not found")
         now = int(time.time())
+        cached = directory_cache.get(realm_id)
+        if cached and cached[0] > now:
+            return cached[1]
         bridges = []
         for row in db.list_by_realm(realm_id):
             online = (now - row["last_seen"]) <= cfg.ONLINE_WINDOW_SECONDS
@@ -110,7 +153,9 @@ def create_app(db_path=None):
                 "last_seen": row["last_seen"],
                 "registration_seq": row["registration_seq"],
             })
-        return {"realm_id": realm_id, "bridges": bridges}
+        response = {"realm_id": realm_id, "bridges": bridges}
+        directory_cache[realm_id] = (now + cfg.DIRECTORY_CACHE_TTL_SECONDS, response)
+        return response
 
     @app.delete("/api/v1/bridges/{bridge_id}")
     def delete_bridge(bridge_id: str, request: Request,
@@ -120,6 +165,7 @@ def create_app(db_path=None):
             raise HTTPException(status_code=401, detail="owner credential required")
         if not db.delete(bridge_id):
             raise HTTPException(status_code=404, detail="unknown bridge")
+        invalidate_directory_cache()
         return {"ok": True}
 
     return app
